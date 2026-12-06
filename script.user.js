@@ -1,127 +1,124 @@
 // ==UserScript==
 // @name         移除超星鼠标监听
 // @name:en      Remove-ChaoXing-Listeners
-// @version      1.0.0
-// @description  屏蔽超星学习通页面的部分监听器
-// @author       uednd
-// @homepage     https://github.com/uednd/Remove-ChaoXing-Listeners
+// @version      1.1.0
+// @description  处理学习通播放器的鼠标移出暂停和浏览器内的多开暂停
+// @author       UE-DND
+// @homepage     https://github.com/CQUT-OpenProject/Remove-ChaoXing-Listeners
 // @license      MIT
 // @match        https://*.chaoxing.com/*
 // @grant        none
 // @run-at       document-start
+// @sandbox      raw
 // ==/UserScript==
 
-(function() {
+(function () {
     'use strict';
 
     const CONFIG = {
-        enableDebugLog: false,           // 启用调试日志
-        bypassMultiDeviceDetection: true // 屏蔽多开监测
+        enableDebugLog: false,
+        bypassMultiDeviceDetection: true // 关闭浏览器内的多开暂停
     };
 
-    function log(message, ...args) {
+    function log(message) {
         if (CONFIG.enableDebugLog) {
-            console.log(`[Remove-ChaoXing-Listeners] ${message}`, ...args);
+            console.debug(`[Remove-ChaoXing-Listeners] ${message}`);
         }
     }
 
-    function bypassMultiDeviceDetection() {
-        if (!CONFIG.bypassMultiDeviceDetection) return;
+    function isLegacyMonitorScript(element, value) {
+        if (typeof value !== 'string' || !(element instanceof HTMLScriptElement)) {
+            return false;
+        }
+        try {
+            const url = new URL(value, element.baseURI);
+            return url.origin === 'https://detect.chaoxing.com' && url.pathname === '/api/monitor';
+        } catch {
+            return false;
+        }
+    }
 
-        log('开始绕过多开检测');
+    function blockLegacyMonitorScript() {
+        const scriptPrototype = HTMLScriptElement.prototype;
+        const src = Object.getOwnPropertyDescriptor(scriptPrototype, 'src');
+        const setAttribute = scriptPrototype.setAttribute;
 
-        const originalCreateElement = document.createElement.bind(document);
-        document.createElement = function(tagName) {
-            const element = originalCreateElement(tagName);
+        Object.defineProperty(scriptPrototype, 'src', {
+            ...src,
+            set(value) {
+                if (isLegacyMonitorScript(this, value)) {
+                    log('已拦截旧版多开检测脚本');
+                    return;
+                }
+                src.set.apply(this, arguments);
+            }
+        });
 
-            if (tagName && tagName.toLowerCase() === 'script') {
-                const originalSetAttribute = element.setAttribute.bind(element);
-                const originalGetAttribute = element.getAttribute.bind(element);
+        Object.defineProperty(scriptPrototype, 'setAttribute', {
+            configurable: true,
+            writable: true,
+            value(name, value) {
+                if (typeof name === 'string' && name.toLowerCase() === 'src' && isLegacyMonitorScript(this, value)) {
+                    log('已拦截旧版多开检测脚本');
+                    return;
+                }
+                return setAttribute.apply(this, arguments);
+            }
+        });
+    }
 
-                let actualSrc = null;
+    function installPlaybackAdapter() {
+        const videojs = window.videojs;
+        if (typeof videojs?.getPlugin !== 'function' ||
+            typeof videojs.deregisterPlugin !== 'function' ||
+            typeof videojs.registerPlugin !== 'function') {
+            return false;
+        }
 
-                element.setAttribute = function(name, value) {
-                    if (name === 'src' && typeof value === 'string') {
-                        if (value.includes('detect.chaoxing.com/api/monitor')) {
-                            log('已阻止多开检测请求:', value.substring(0, 100));
-                            return;
-                        }
-                    }
-                    return originalSetAttribute(name, value);
-                };
+        const pluginName = 'studyControl';
+        const StudyControl = videojs.getPlugin(pluginName);
+        if (typeof StudyControl !== 'function') {
+            return false;
+        }
 
-                Object.defineProperty(element, 'src', {
-                    set: function(value) {
-                        if (typeof value === 'string' && value.includes('detect.chaoxing.com/api/monitor')) {
-                            log('已阻止多开检测请求(src赋值):', value.substring(0, 100));
-                            return;
-                        }
-                        actualSrc = value;
-                        originalSetAttribute('src', value);
-                    },
-                    get: function() {
-                        return actualSrc || originalGetAttribute('src') || '';
-                    },
-                    configurable: true,
-                    enumerable: true
-                });
+        class AdaptedStudyControl extends StudyControl {
+            constructor(player, options) {
+                super(player, options?.enableSwitchWindow === 1
+                    ? options
+                    : { ...options, enableSwitchWindow: 1 });
             }
 
-            return element;
-        };
-
-        const originalSetInterval = window.setInterval;
-        window.setInterval = function(callback, delay, ...args) {
-            if (delay === 30000) {
-                const callbackStr = callback.toString();
-                if (callbackStr.includes('detect.chaoxing.com') ||
-                    callbackStr.includes('monitor')) {
-                    log('已阻止多开检测定时器');
-                    return -1;
+            singleton(player) {
+                if (!CONFIG.bypassMultiDeviceDetection) {
+                    return super.singleton(player);
                 }
             }
-            return originalSetInterval.call(this, callback, delay, ...args);
-        };
-    }
-
-    bypassMultiDeviceDetection();
-
-    const originalAddEventListener = EventTarget.prototype.addEventListener;
-
-    EventTarget.prototype.addEventListener = function(type, listener, options) {
-        if ((type === 'mouseout' || type === 'mouseover') &&
-            (this === document || this === window || this === document.documentElement || this === document.body)) {
-            log(`阻止添加 ${type} 监听器到:`, this.constructor.name);
-            return;
         }
-        return originalAddEventListener.call(this, type, listener, options);
-    };
 
-    function removeExistingListeners(source = 'unknown') {
-        log(`移除监听器 (来源: ${source})`);
+        videojs.deregisterPlugin(pluginName);
         try {
-            if (document.onmouseout) document.onmouseout = null;
-            if (document.onmouseover) document.onmouseover = null;
-            if (window.onmouseout) window.onmouseout = null;
-            if (window.onmouseover) window.onmouseover = null;
-            if (document.documentElement) {
-                if (document.documentElement.onmouseout) document.documentElement.onmouseout = null;
-                if (document.documentElement.onmouseover) document.documentElement.onmouseover = null;
-            }
-            if (document.body) {
-                if (document.body.onmouseout) document.body.onmouseout = null;
-                if (document.body.onmouseover) document.body.onmouseover = null;
-            }
-            log('监听器移除完成');
+            videojs.registerPlugin(pluginName, AdaptedStudyControl);
+            log('已适配学习通播放器');
         } catch (error) {
-            console.error('[Remove-ChaoXing-Listeners] 移除监听器时出错:', error);
+            videojs.registerPlugin(pluginName, StudyControl);
+            log(`无法适配播放器的鼠标移出暂停：${error}`);
+        }
+
+        return true;
+    }
+
+    function onScriptLoad(event) {
+        if (event.target instanceof HTMLScriptElement && installPlaybackAdapter()) {
+            document.removeEventListener('load', onScriptLoad, true);
         }
     }
 
-    window.addEventListener('load', function() {
-        removeExistingListeners('load');
-    }, { once: true });
+    if (/^\/ananas\/modules\/video\/index(?:_new)?\.html$/.test(location.pathname) && !installPlaybackAdapter()) {
+        // 播放器扩展由独立脚本注册，课程播放器随后才会初始化。
+        document.addEventListener('load', onScriptLoad, true);
+    }
 
-    log('脚本已启动');
-
+    if (CONFIG.bypassMultiDeviceDetection) {
+        blockLegacyMonitorScript();
+    }
 })();
